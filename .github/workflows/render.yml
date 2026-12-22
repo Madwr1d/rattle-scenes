@@ -1,0 +1,124 @@
+name: render-scenes
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ['scenes/**', 'tools/**', '.github/workflows/render.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-scenes
+  cancel-in-progress: false
+
+env:
+  # Upstream source, official repo, full commit sha (short 3237c1496 expanded via GitHub API, 2026-12-22).
+  RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  # Prebuilt, unofficial: mikamika06/rattleup release rattle-3237c1496 (Apache-2.0). Archive digest as listed by the
+  # GitHub release API, in the release notes and in nwnuyhs/rattle-docker's Dockerfile (three sources agree).
+  ARCHIVE_URL: https://github.com/mikamika06/rattleup/releases/download/rattle-3237c1496/rattle-x86_64-linux.tar.zst
+  ARCHIVE_SHA256: 71fce15c5c67b74e81a5236d9e5d1a3018adb6ad7244cd82bafa6cd810b3d78f
+  # Reported by 4+ independent bootstraps in anthropics/rattle#13 (and rattleup BUILD-INFO, ngmisl provenance).
+  COMPILER_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+  SCENES: monolith-01 flower-01
+  WIDTH: "360"
+  HEIGHT: "780"
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      # actions/checkout v4.4.0 (releases-v4 branch; newest v4; v7.0.1 is the newest major as of 2026-12-22)
+      - name: Checkout scene sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Checkout upstream Rattle at the pinned commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: upstream
+          persist-credentials: false
+
+      - name: Verify upstream commit and machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream rev-parse HEAD)" = "$RATTLE_COMMIT"
+          grep -qw avx2 /proc/cpuinfo   # Rattle needs AVX2; the default kernel for the ray tracer is avx2
+          nproc; free -g; df -h / /mnt
+          command -v bazel || command -v bazelisk || { echo "TODO: no bazel/bazelisk on this runner image"; exit 1; }
+          command -v zstd python3 >/dev/null
+
+      - name: Add swap (Rattle proofs can exceed 16 GiB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -g
+
+      - name: Download prebuilt compiler archive and verify both hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/unpack"
+          curl -fL --proto '=https' --tlsv1.2 --retry 3 -o "$RUNNER_TEMP/dl/rattle.tar.zst" "$ARCHIVE_URL"
+          echo "$ARCHIVE_SHA256  $RUNNER_TEMP/dl/rattle.tar.zst" | sha256sum -c -        # fails hard on mismatch
+          # Extract ONLY bin/rattle (archive is 925 MB; layout rattle-x86_64-linux/bin/rattle per rattle-docker's Dockerfile).
+          zstd -dc "$RUNNER_TEMP/dl/rattle.tar.zst" | tar -xf - -C "$RUNNER_TEMP/unpack" --wildcards '*/bin/rattle'
+          test "$(find "$RUNNER_TEMP/unpack" -type f -name rattle | wc -l)" = 1
+          COMPILER="$(find "$RUNNER_TEMP/unpack" -type f -name rattle)"
+          echo "$COMPILER_SHA256  $COMPILER" | sha256sum -c -                            # fails hard on mismatch
+          mkdir -p upstream/rattle/build
+          install -m 755 "$COMPILER" upstream/rattle/build/rattle
+          echo "$COMPILER_SHA256  upstream/rattle/build/rattle" | sha256sum -c -
+          # Deliberately NOT using the archive's checked.tar.gz (recorded proofs taken on trust): Bazel re-proves
+          # the logic and standard library with the hash-verified compiler. No `--define checked=take`.
+
+      - name: Build the verified ray tracer (claim)
+        shell: bash
+        working-directory: upstream/rattle
+        run: |
+          set -euo pipefail
+          time bazel build --verbose_failures //examples/ray_tracer/claim
+          ls -l bazel-bin/examples/ray_tracer/claim/claim
+          sha256sum bazel-bin/examples/ray_tracer/claim/claim
+
+      - name: Render the scenes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          CLAIM=upstream/rattle/bazel-bin/examples/ray_tracer/claim/claim
+          for S in $SCENES; do
+            python3 -I tools/make_scene.py "scenes/$S/scene.json" "out/$S.bin"
+            time "$CLAIM" < "out/$S.bin" > "out/$S.ppm"
+            test "$(stat -c %s "out/$S.ppm")" = "$((15 + WIDTH * HEIGHT * 3))"
+            python3 -I tools/ppm_to_png.py "out/$S.ppm" "out/$S.png"
+          done
+          {
+            echo "Rattle source: anthropics/rattle $RATTLE_COMMIT"
+            echo "compiler sha256: $COMPILER_SHA256 (unofficial prebuilt, hash checked)"
+            echo "Computed by Rattle: the .ppm pixels. Plain Python: scene packing and PNG conversion."
+            sha256sum "$CLAIM" out/*.bin out/*.ppm out/*.png
+          } | tee out/provenance.txt
+
+      # actions/upload-artifact v4.6.2 (newest v4; v7.0.2 is the newest major)
+      - name: Upload frame
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: frames-${{ github.run_id }}
+          path: |
+            out/*.png
+            out/*.ppm
+            out/provenance.txt
+          retention-days: 30
+          if-no-files-found: error
