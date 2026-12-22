@@ -4,7 +4,7 @@
 Format = rattle/examples/ray_tracer/demo/src/save.rs (writer) and claim/src/files.rt (reader),
 upstream commit 3237c1496bb7566637d2bacf51c67d8c984d4e56. Little endian:
   u16 width, u16 height
-  camera: eye, corner, right, down          (4 points, each 3 x i16)
+  camera: eye, corner, right, down          (4 points, each 3 x i16; corner is measured from the eye)
   sun: center (point), i16 radius, rgb u8x3
   sky: rgb
   u32 thing count, u32 noise count
